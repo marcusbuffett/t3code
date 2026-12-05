@@ -11,6 +11,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
+import { routineSpan } from "@t3tools/shared/observability";
 
 export const MAX_OVERDUE_ARM_MS = 24 * 60 * 60 * 1000;
 
@@ -78,14 +79,31 @@ export function limitRecoveryCommand(
   };
 }
 
-// Events that can make a thread a candidate or change its command; streaming items cannot.
-const affectsLimitRecovery = (event: OrchestrationV2DomainEvent) =>
-  event.type.startsWith("thread.") ||
-  event.type === "run.created" ||
-  event.type === "run.updated" ||
-  event.type === "runtime-request.updated" ||
-  event.type.startsWith("provider-session.") ||
-  (event.type === "turn-item.updated" && event.payload.type === "error");
+// Events that can make a thread a candidate or change its command; streaming and unrelated thread metadata cannot.
+const affectsLimitRecovery = (event: OrchestrationV2DomainEvent) => {
+  switch (event.type) {
+    case "thread.archived":
+    case "thread.unarchived":
+    case "thread.deleted":
+    case "thread.settled":
+    case "thread.unsettled":
+    case "thread.snoozed":
+    case "thread.unsnoozed":
+    case "thread.metadata-updated":
+    case "thread.provider-switched":
+    case "run.created":
+    case "run.updated":
+    case "runtime-request.updated":
+    case "provider-session.attached":
+    case "provider-session.updated":
+    case "provider-session.detached":
+      return true;
+    case "turn-item.updated":
+      return event.payload.type === "error";
+    default:
+      return false;
+  }
+};
 
 const makeSweep = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -99,7 +117,7 @@ const makeSweep = Effect.gen(function* () {
     ),
   );
   yield* forkParked(Stream.runForEach(settings.streamChanges, () => due.invalidate));
-  return Effect.fn("UsageLimitRecoveryWorker.sweep")(function* () {
+  return Effect.fn("UsageLimitRecoveryWorker.sweep", { attributes: routineSpan })(function* () {
     const now = yield* DateTime.now;
     const nowMs = DateTime.toEpochMillis(now);
     if (yield* due.isIdle(nowMs)) return;

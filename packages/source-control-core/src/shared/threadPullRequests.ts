@@ -24,6 +24,15 @@ function latestUpdatedAt(link: ThreadPullRequestLink): number {
   return Number.isNaN(ms) ? 0 : ms;
 }
 
+/** A PR that landed on a branch before the PR from that branch was linked is not a layer on it. */
+function landedBeforeLinked(link: ThreadPullRequestLink, parent: ThreadPullRequestLink): boolean {
+  const snapshot = link.snapshot;
+  if (snapshot === null || snapshot.state === "open") return false;
+  const landedAt = Date.parse(snapshot.mergedAt ?? snapshot.closedAt ?? "");
+  const parentLinkedAt = Date.parse(parent.linkedAt);
+  return !Number.isNaN(landedAt) && !Number.isNaN(parentLinkedAt) && landedAt < parentLinkedAt;
+}
+
 function linkedAtMs(link: ThreadPullRequestLink): number {
   const ms = Date.parse(link.linkedAt);
   return Number.isNaN(ms) ? 0 : ms;
@@ -33,7 +42,6 @@ function maxTimestamp(
   layers: ReadonlyArray<ThreadPullRequestLink>,
   read: (link: ThreadPullRequestLink) => number,
 ): number {
-  if (layers.length === 1) return read(layers[0]!);
   let max = Number.NEGATIVE_INFINITY;
   for (const link of layers) {
     const value = read(link);
@@ -193,32 +201,23 @@ export function makeThreadPullRequests(
     if (open.length > 1) {
       const openChains: Array<ReadonlyArray<ThreadPullRequestLink>> = [];
       for (const chain of chains) {
-        if (chain.layers.length === 1) {
-          if (isOpen(chain.layers[0]!)) openChains.push(chain.layers);
-          continue;
-        }
         const openLayers = layersFromTop(chain).filter(isOpen);
         if (openLayers.length > 0) openChains.push(openLayers);
       }
-      let ordered: ReadonlyArray<ThreadPullRequestLink>;
-      if (openChains.length === 1) {
-        ordered = openChains[0]!;
-      } else {
-        const sorted = openChains
-          .map((layers, index) => ({
-            layers,
-            index,
-            newestLinkedAt: maxTimestamp(layers, linkedAtMs),
-          }))
-          .sort(
-            (left, right) => right.newestLinkedAt - left.newestLinkedAt || left.index - right.index,
-          );
-        const merged: Array<ThreadPullRequestLink> = [];
-        for (const entry of sorted) {
-          for (const layer of entry.layers) merged.push(layer);
-        }
-        ordered = merged;
-      }
+      const ordered =
+        openChains.length === 1
+          ? openChains[0]!
+          : openChains
+              .map((layers, index) => ({
+                layers,
+                index,
+                newestLinkedAt: maxTimestamp(layers, linkedAtMs),
+              }))
+              .sort(
+                (left, right) =>
+                  right.newestLinkedAt - left.newestLinkedAt || left.index - right.index,
+              )
+              .flatMap((chain) => chain.layers);
       return { kind: "stack", open: ordered, top: ordered[0]! };
     }
     if (chains.length === 1) {
@@ -307,7 +306,9 @@ export function makeThreadPullRequests(
     const parentOf = (link: ThreadPullRequestLink) => {
       if (link.snapshot === null) return undefined;
       const parent = byHead.get(branchKey(link, link.snapshot.baseBranch));
-      return parent == null || parent === link ? undefined : parent;
+      return parent == null || parent === link || landedBeforeLinked(link, parent)
+        ? undefined
+        : parent;
     };
     const children = new Map<string, Array<ThreadPullRequestLink>>();
     for (const link of remaining) {
@@ -350,20 +351,36 @@ export function makeThreadPullRequests(
 
   function resolveThreadPullRequestBadge(
     pullRequests: ReadonlyArray<ThreadPullRequestLink> | undefined,
+    status?: (link: ThreadPullRequestLink) => {
+      readonly state: NonNullable<ThreadPullRequestLink["snapshot"]>["state"];
+      readonly isDraft?: boolean | undefined;
+    } | null,
   ): ThreadPullRequestBadge | null {
     if (pullRequests === undefined || pullRequests.length === 0) return null;
+    // A caller-supplied status reads live state, so only the snapshot-based badge is cacheable.
+    if (status !== undefined) return computeThreadPullRequestBadge(pullRequests, status);
     if (badgeByLinks.has(pullRequests)) return badgeByLinks.get(pullRequests)!;
+    const badge = computeThreadPullRequestBadge(pullRequests, (link) => link.snapshot);
+    badgeByLinks.set(pullRequests, badge);
+    return badge;
+  }
+
+  function computeThreadPullRequestBadge(
+    pullRequests: ReadonlyArray<ThreadPullRequestLink>,
+    status: (link: ThreadPullRequestLink) => {
+      readonly state: NonNullable<ThreadPullRequestLink["snapshot"]>["state"];
+      readonly isDraft?: boolean | undefined;
+    } | null,
+  ): ThreadPullRequestBadge | null {
     const visible = visibleThreadPullRequests(pullRequests);
-    if (visible.length === 0) {
-      badgeByLinks.set(pullRequests, null);
-      return null;
-    }
+    if (visible.length === 0) return null;
     let allDraft = true;
     let hasOpen = false;
     let allMerged = true;
     for (const link of visible) {
-      const linkState = link.snapshot?.state ?? "open";
-      if (linkState !== "open" || link.snapshot?.isDraft !== true) allDraft = false;
+      const entry = status(link);
+      const linkState = entry?.state ?? "open";
+      if (linkState !== "open" || entry?.isDraft !== true) allDraft = false;
       if (linkState === "open") hasOpen = true;
       if (linkState !== "merged") allMerged = false;
     }
@@ -374,12 +391,9 @@ export function makeThreadPullRequests(
         : allMerged
           ? "merged"
           : "closed";
-    const badge: ThreadPullRequestBadge =
-      visible.length > 1 && resolveThreadPullRequestChains(pullRequests).length === 1
-        ? { kind: "stack", layers: visible.length, state }
-        : { kind: "pull-request", others: visible.length - 1, state };
-    badgeByLinks.set(pullRequests, badge);
-    return badge;
+    return visible.length > 1 && resolveThreadPullRequestChains(pullRequests).length === 1
+      ? { kind: "stack", layers: visible.length, state }
+      : { kind: "pull-request", others: visible.length - 1, state };
   }
 
   /** Older V2 event payloads stored one link; an explicit empty array means it was unlinked. */
@@ -403,15 +417,37 @@ export function makeThreadPullRequests(
         ];
   }
 
+  /** Unlinking the branch's own pull request leaves a tombstone, so it no longer stands in. */
+  function isThreadPullRequestDismissed(
+    links: ReadonlyArray<ThreadPullRequestLink>,
+    url: string,
+  ): boolean {
+    const tombstones = links.filter((link) => link.source === "stack-dismissed");
+    if (tombstones.length === 0) return false;
+    const parsed = parse(url);
+    const target = url.toLowerCase();
+    return tombstones.some(
+      (link) =>
+        link.url.toLowerCase() === target ||
+        (parsed !== null && threadPullRequestKeysEqual(link, parsed)),
+    );
+  }
+
   function applyThreadPullRequestLinkUpdate(
     thread: OrchestrationV2AppThread,
     updated: ThreadPullRequestLink,
   ): OrchestrationV2AppThread {
+    // Links stored before a forge's key canonicalization widened (a TanStack Source companion
+    // repository) can name one pull request twice; the update stands for both.
+    let replaced = false;
     return {
       ...thread,
-      pullRequests: threadPullRequestsOf(thread).map((link) =>
-        threadPullRequestKeysEqual(link, updated) ? updated : link,
-      ),
+      pullRequests: threadPullRequestsOf(thread).flatMap((link) => {
+        if (!threadPullRequestKeysEqual(link, updated)) return [link];
+        if (replaced) return [];
+        replaced = true;
+        return [updated];
+      }),
     };
   }
 
@@ -425,6 +461,7 @@ export function makeThreadPullRequests(
     resolveThreadPullRequestChains,
     resolveThreadPullRequestBadge,
     threadPullRequestsOf,
+    isThreadPullRequestDismissed,
     applyThreadPullRequestLinkUpdate,
   };
 }
@@ -458,19 +495,18 @@ export function pullRequestListLines(
       updatedAt: maxTimestamp(chain.layers, latestUpdatedAt),
     }))
     .sort((left, right) => right.updatedAt - left.updatedAt || left.index - right.index);
-  const lines: Array<PullRequestListLine> = [];
-  for (const { chain } of ordered) {
+  const lines = ordered.flatMap(({ chain }) => {
     const chainKey = chainKeyOf(chain);
-    const stack = chain.layers.length > 1 ? { kind: chain.kind, size: chain.layers.length } : null;
-    for (let index = 0; index < chain.layers.length; index++) {
-      lines.push({
-        link: chain.layers[index]!,
-        depth: chain.depths[index]!,
-        chainKey,
-        stack: index === 0 ? stack : null,
-      });
-    }
-  }
+    return chain.layers.map((link, index) => ({
+      link,
+      depth: chain.depths[index]!,
+      chainKey,
+      stack:
+        index === 0 && chain.layers.length > 1
+          ? { kind: chain.kind, size: chain.layers.length }
+          : null,
+    }));
+  });
   listLinesByChains.set(chains, lines);
   return lines;
 }

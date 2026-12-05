@@ -1,17 +1,14 @@
 import type { ThreadLinkedPullRequest, ThreadPullRequestLink } from "@t3tools/contracts";
 
+import { parseUrl } from "./url.ts";
+
 /** Tombstones prevent sync from re-adding hidden members. */
 export function visibleThreadPullRequests(
   links: ReadonlyArray<ThreadPullRequestLink>,
 ): ReadonlyArray<ThreadPullRequestLink> {
-  let hasDismissed = false;
-  for (const link of links) {
-    if (link.source === "stack-dismissed") {
-      hasDismissed = true;
-      break;
-    }
-  }
-  return hasDismissed ? links.filter((link) => link.source !== "stack-dismissed") : links;
+  const isVisible = (link: ThreadPullRequestLink) => link.source !== "stack-dismissed";
+  // Keep the caller's array when nothing is dismissed, so memoized consumers stay stable.
+  return links.every(isVisible) ? links : links.filter(isVisible);
 }
 
 export function threadPullRequestUpdatedAtMs(link: ThreadPullRequestLink): number {
@@ -50,10 +47,28 @@ export function threadSearchPullRequests(thread: {
     const newestFirst = visibleThreadPullRequests(thread.pullRequests)
       .map((link, index) => ({ link, index, updatedAt: threadPullRequestUpdatedAtMs(link) }))
       .sort((left, right) => right.updatedAt - left.updatedAt || left.index - right.index);
-    return branch.concat(
-      newestFirst.map(({ link }, index) =>
-        entry(link, index < SEARCHED_PULL_REQUEST_TITLES ? (link.snapshot?.title ?? null) : null),
-      ),
+    // The synced link carries the title, so the same PR from the branch would only shadow it.
+    // Match by identity, since a link can be a comment or files-tab URL; only the URL names the
+    // host, and another forge can share the repository path and number.
+    const branchPullRequest = thread.branchPullRequest;
+    const branchHost = branchPullRequest && parseUrl(branchPullRequest.url)?.host;
+    const branchLink =
+      branchPullRequest && branchHost
+        ? thread.pullRequests.find(
+            (link) =>
+              link.number === branchPullRequest.number &&
+              link.repository.toLowerCase() === branchPullRequest.repository.toLowerCase() &&
+              parseUrl(link.url)?.host === branchHost,
+          )
+        : undefined;
+    return (branchLink ? [] : branch).concat(
+      newestFirst.map(({ link }, index) => {
+        const title = index < SEARCHED_PULL_REQUEST_TITLES ? link.snapshot?.title : null;
+        const result = entry(link, title ?? null);
+        return branchPullRequest && link === branchLink && link.url !== branchPullRequest.url
+          ? { ...result, references: [...result.references, branchPullRequest.url] }
+          : result;
+      }),
     );
   }
   return thread.linkedPullRequest ? branch.concat(entry(thread.linkedPullRequest, null)) : branch;
