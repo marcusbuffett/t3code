@@ -12,6 +12,7 @@ import {
   describeAntigravitySubagentLaunches,
   readAntigravityChildrenAtWork,
   readAntigravityChildWork,
+  readAntigravityDetachedChildrenAtWork,
   readAntigravityPendingReply,
   readAntigravitySubagentTranscript,
   transcriptToSubagentEntries,
@@ -448,6 +449,150 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
         }),
       ).toEqual([]);
     }),
+  );
+
+  it.effect(
+    "ignores detached children stopped by server restart or force cancellation until revived by send_message",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-stopped-" });
+        const unrevived = "0a591388-d9d9-439d-a2a0-90932fd25b39";
+        const writeJson = (segments: ReadonlyArray<string>, value: unknown) => {
+          const file = path.join(profile, "antigravity-acp", "brain", ...segments);
+          return fs
+            .makeDirectory(path.dirname(file), { recursive: true })
+            .pipe(Effect.andThen(fs.writeFileString(file, JSON.stringify(value))));
+        };
+        const fromParent = (
+          child: string,
+          name: string,
+          toolName: string,
+          callId: string,
+          timestamp: string,
+        ) =>
+          writeJson([child, ".system_generated", "messages", `${name}.json`], {
+            sender: ROOT,
+            timestamp,
+            content: LAUNCH.prompt,
+            sourceMetadata: {
+              tool: {
+                conversationId: ROOT,
+                toolCall: {
+                  id: callId,
+                  name: toolName,
+                  argumentsJson: JSON.stringify({
+                    TypeName: "self",
+                    Role: LAUNCH.role,
+                    Prompt: LAUNCH.prompt,
+                  }),
+                },
+              },
+            },
+          });
+
+        for (const [child, callId] of [
+          [CHILD, "call_child_1"],
+          [unrevived, "call_child_2"],
+        ] as const) {
+          yield* writeJson([ROOT, ".system_generated", "subagents", `${child}.json`], {
+            conversationId: child,
+            subagentDescriptor: { typeName: "self", role: LAUNCH.role },
+            state: "SUBAGENT_STATE_ALIVE",
+          });
+          yield* fromParent(child, "launch", "invoke_subagent", callId, "2026-12-05T17:22:02.934Z");
+        }
+
+        // Unrelated system idle reminder does not mark running subagents stopped.
+        yield* writeJson([ROOT, ".system_generated", "messages", "idle-reminder.json"], {
+          sender: "system",
+          timestamp: "2026-12-05T17:52:00.000Z",
+          content:
+            "[Notice] The conversation has been idle for 30m with background tasks or subagents still running.",
+          sourceMetadata: { conversationId: ROOT },
+        });
+        expect(
+          (yield* readAntigravityChildrenAtWork({
+            profileDirectory: profile,
+            rootSessionId: ROOT,
+            toolCallIds: ["call_child_1", "call_child_2"],
+          })).toSorted(),
+        ).toEqual(["call_child_1", "call_child_2"]);
+
+        // Server restart stops all prior children even though their subagent records remain ALIVE.
+        yield* writeJson([ROOT, ".system_generated", "messages", "restart.json"], {
+          sender: "system",
+          priority: "MESSAGE_PRIORITY_LOW",
+          timestamp: "2026-12-05T18:13:02.812Z",
+          content:
+            "[Notice] All your subagents and background tasks have been stopped due to server restart. If you want a subagent to continue working, it needs to be revived by sending it a new message.",
+        });
+        expect(
+          yield* readAntigravityChildrenAtWork({
+            profileDirectory: profile,
+            rootSessionId: ROOT,
+            toolCallIds: ["call_child_1", "call_child_2"],
+          }),
+        ).toEqual([]);
+        expect(
+          yield* readAntigravityDetachedChildrenAtWork({
+            profileDirectory: profile,
+            rootSessionId: ROOT,
+          }),
+        ).toEqual([]);
+
+        // Reviving one child via send_message after the stop notice makes only that child active.
+        yield* fromParent(
+          CHILD,
+          "revive",
+          "send_message",
+          "call_revive_1",
+          "2026-12-05T18:15:00.000Z",
+        );
+        expect(
+          yield* readAntigravityChildrenAtWork({
+            profileDirectory: profile,
+            rootSessionId: ROOT,
+            toolCallIds: ["call_child_1", "call_child_2"],
+          }),
+        ).toEqual(["call_child_1"]);
+        expect(
+          yield* readAntigravityDetachedChildrenAtWork({
+            profileDirectory: profile,
+            rootSessionId: ROOT,
+          }),
+        ).toEqual([
+          {
+            nativeTaskId: "call_child_1",
+            childSessionId: CHILD,
+            title: LAUNCH.role,
+            prompt: LAUNCH.prompt,
+          },
+        ]);
+
+        // User force cancellation stops the revived child too.
+        yield* writeJson([ROOT, ".system_generated", "messages", "cancel.json"], {
+          sender: "system",
+          priority: "MESSAGE_PRIORITY_LOW",
+          timestamp: "2026-12-05T18:16:00.000Z",
+          content:
+            "[Notice] All your subagents and background tasks have been stopped due to user force cancellation. If you want a subagent to continue working, it needs to be revived by sending it a new message.",
+        });
+        expect(
+          yield* readAntigravityChildrenAtWork({
+            profileDirectory: profile,
+            rootSessionId: ROOT,
+            toolCallIds: ["call_child_1", "call_child_2"],
+          }),
+        ).toEqual([]);
+        expect(
+          yield* readAntigravityDetachedChildrenAtWork({
+            profileDirectory: profile,
+            rootSessionId: ROOT,
+          }),
+        ).toEqual([]);
+      }),
   );
 
   it.effect(

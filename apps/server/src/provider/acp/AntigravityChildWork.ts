@@ -1284,28 +1284,58 @@ const messageTime = (message: ChildMessage, missing: number) => {
   return Number.isNaN(time) ? missing : time;
 };
 
-/** Latest report per child in the parent's inbox; an undated report counts as the latest. */
-function lastReportTimes(parentInbox: ReadonlyArray<ChildMessage>) {
-  const reported = new Map<string | undefined, number>();
-  for (const message of parentInbox) {
-    // A child that ends its turn without send_message is reported by the runtime's
-    // "has gone idle" notice, which names the child only in its metadata.
-    const childId =
-      message.sender === "system" ? message.sourceMetadata?.conversationId : message.sender;
-    const time = messageTime(message, Number.POSITIVE_INFINITY);
-    reported.set(childId, Math.max(reported.get(childId) ?? Number.NEGATIVE_INFINITY, time));
-  }
-  return reported;
+const ALL_SUBAGENTS_STOPPED_NOTICE =
+  /\bAll your subagents and background tasks have been stopped\b/;
+
+interface ParentInboxReports {
+  readonly byChild: ReadonlyMap<string | undefined, number>;
+  readonly allStoppedAt: number | undefined;
 }
 
-/** A reported child is at work again once the parent writes to it (e.g. `send_message`) after its report. */
+/** Latest report per child in the parent's inbox, plus any session-wide stop notice. */
+function lastReportTimes(parentInbox: ReadonlyArray<ChildMessage>): ParentInboxReports {
+  const byChild = new Map<string | undefined, number>();
+  let allStoppedAt: number | undefined;
+  for (const message of parentInbox) {
+    const time = messageTime(message, Number.POSITIVE_INFINITY);
+    if (message.sender === "system") {
+      // agy stops all subagents on server restart and user force cancellation without updating
+      // their SUBAGENT_STATE_ALIVE records, emitting this notice to the parent inbox instead.
+      if (ALL_SUBAGENTS_STOPPED_NOTICE.test(message.content ?? "")) {
+        allStoppedAt = allStoppedAt === undefined ? time : Math.max(allStoppedAt, time);
+      } else {
+        // A child that ends its turn without send_message is reported by the runtime's
+        // "has gone idle" notice, which names the child only in its metadata.
+        const childId = message.sourceMetadata?.conversationId;
+        if (childId !== undefined) {
+          byChild.set(childId, Math.max(byChild.get(childId) ?? Number.NEGATIVE_INFINITY, time));
+        }
+      }
+      continue;
+    }
+    byChild.set(
+      message.sender,
+      Math.max(byChild.get(message.sender) ?? Number.NEGATIVE_INFINITY, time),
+    );
+  }
+  return { byChild, allStoppedAt };
+}
+
+function lastStoppedTime(reports: ParentInboxReports, childId: string): number | undefined {
+  const childReport = reports.byChild.get(childId);
+  if (childReport === undefined) return reports.allStoppedAt;
+  if (reports.allStoppedAt === undefined) return childReport;
+  return Math.max(childReport, reports.allStoppedAt);
+}
+
+/** A reported or stopped child is at work again once the parent writes to it after that stop. */
 function instructedSinceReport(
-  reported: ReadonlyMap<string | undefined, number>,
+  reported: ParentInboxReports,
   childId: string,
   childInbox: ReadonlyArray<ChildMessage>,
   rootSessionId: string,
 ) {
-  const lastReport = reported.get(childId);
+  const lastReport = lastStoppedTime(reported, childId);
   if (lastReport === undefined) return true;
   return childInbox.some(
     (message) =>
@@ -1684,8 +1714,8 @@ export const readAntigravityChildrenAtWork = Effect.fn("readAntigravityChildrenA
         detachedCount += 1;
         childIds.add(convId);
       }
-      let reported: ReadonlyMap<string | undefined, number> | null | undefined;
-      const getReported = async (): Promise<ReadonlyMap<string | undefined, number> | null> => {
+      let reported: ParentInboxReports | null | undefined;
+      const getReported = async (): Promise<ParentInboxReports | null> => {
         if (reported === undefined) {
           try {
             reported = lastReportTimes(await readInbox(profileRoot, input.rootSessionId));
@@ -1716,7 +1746,7 @@ export const readAntigravityChildrenAtWork = Effect.fn("readAntigravityChildrenA
         } else {
           const reportedAt = await getReported();
           if (reportedAt === null) continue;
-          if (reportedAt.has(childId)) {
+          if (lastStoppedTime(reportedAt, childId) !== undefined) {
             try {
               childMessages = await readInbox(profileRoot, childId);
             } catch {
@@ -1766,8 +1796,8 @@ export const readAntigravityChildrenAtWork = Effect.fn("readAntigravityChildrenA
 
 /**
  * `invoke_subagent` children of the session still at work, keyed by their launching tool call id.
- * Children outlive T3's process and the run that launched them; agy resumes them after a restart
- * and wakes them on `send_message`, so a later run adopts them from these records.
+ * Children outlive the run that launched them and wake again on `send_message`, so a later run
+ * adopts them from these records unless stopped by a report, kill, or runtime stop notice.
  */
 export const readAntigravityDetachedChildrenAtWork = Effect.fn(
   "readAntigravityDetachedChildrenAtWork",
